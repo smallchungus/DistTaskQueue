@@ -6,7 +6,7 @@ Runbooks for operating DistTaskQueue in production. For *what* each component do
 
 ## 1. System inventory
 
-What runs where. Current home: a Hetzner cpx21 (3 vCPU / 4 GB) running k3s.
+What runs where. Current home: a Hetzner cx23 (2 vCPU / 4 GB, fsn1) running k3s.
 
 | Component | Binary / image | Replicas | Health |
 |---|---|---|---|
@@ -421,7 +421,7 @@ Guidelines based on measured behavior.
 
 | Scenario | Recommended spec |
 |---|---|
-| Personal inbox, ~100 emails/day | 1 vCPU, 2 GB RAM, 30 GB disk minimum. In production: Hetzner cpx21 (3 vCPU / 4 GB, ~€8/mo) with headroom for KEDA scale-out. Runs cold. |
+| Personal inbox, ~100 emails/day | 1 vCPU, 2 GB RAM, 30 GB disk minimum. In production: Hetzner cx23 (2 vCPU / 4 GB, ~$6.5/mo) with headroom for KEDA scale-out. Runs cold. |
 | Personal inbox, ~1,000 emails/day | 2 vCPU, 4 GB RAM. Mostly for the Chromium renders during bursts. |
 | Multi-user, 10 users × 100 emails/day | 2 vCPU, 4 GB RAM + managed Postgres. PVC for workers must be RWX. |
 | Multi-user, 100+ users | Move Postgres + Redis to managed services (RDS + ElastiCache or equivalent). Scale render-worker to 3–5 replicas. Replace `/data` with object storage. |
