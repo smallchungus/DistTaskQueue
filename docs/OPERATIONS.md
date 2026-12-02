@@ -48,6 +48,7 @@ Every binary is 12-factor. No file-based config.
 |---|---|---|
 | `API_ADDR` | `:8080` | Listen address. |
 | `DATABASE_URL` / `REDIS_URL` | empty | **If both empty, dashboard is disabled** (pod still serves `/healthz` and `/version`). Set both to enable `/`, `/api/stats`, `/api/jobs/recent`, `/api/demo/*`. |
+| `GMAIL_SYNC_STALE_AFTER_SEC` | `300` | How old the last successful Gmail poll may be before `/api/stats` reports `gmail_sync.healthy: false` and the dashboard status line turns red. Keep it several times `SCHEDULER_POLL_INTERVAL_SEC`. |
 
 ### worker (`cmd/worker`)
 
@@ -386,6 +387,7 @@ Browser-side revocation (so Google invalidates the refresh token): https://myacc
 - `dtq_queue_depth{stage="fetch|render|upload|test"}` — gauge, LLEN of each queue.
 - `dtq_job_count{status="queued|running|done|dead"}` — gauge.
 - `dtq_alive_workers` — gauge, count of live heartbeat keys.
+- `dtq_last_poll_success_timestamp_seconds` — gauge, Unix time of the newest successful Gmail poll; `0` when no user has synced. Feeds the "Gmail sync stale" alert (§16).
 - Go runtime metrics from `promhttp` (heap, GC, goroutines).
 
 Sample Prometheus scrape config:
@@ -400,7 +402,7 @@ scrape_configs:
 
 ### 9.2 Dashboards
 
-Today: the built-in HTML dashboard at `/`. Queue-depth chart (Chart.js, 60 s window), job counts, live workers, recent jobs.
+Today: the built-in HTML dashboard at `/`. Gmail sync status line (green/red, last successful poll, last email archived), queue-depth chart (Chart.js, 60 s window), job counts, live workers, recent jobs.
 
 Future: Grafana dashboard fed by Prometheus. Not built; one-day task when we add Grafana to the cluster.
 

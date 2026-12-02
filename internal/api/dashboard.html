@@ -49,6 +49,25 @@
     font-size: 13px;
     margin: 4px 0 20px;
   }
+  .sync {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    margin: -8px 0 20px;
+    color: var(--fg-dim);
+  }
+  .sync::before {
+    content: "";
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--fg-dim);
+    flex-shrink: 0;
+  }
+  .sync.ok { color: var(--fg); }
+  .sync.ok::before { background: var(--done); box-shadow: 0 0 8px var(--done); }
+  .sync.down { color: var(--dead); }
+  .sync.down::before { background: var(--dead); box-shadow: 0 0 8px var(--dead); }
   .grid {
     display: grid;
     grid-template-columns: repeat(12, 1fr);
@@ -215,6 +234,7 @@
 <body>
 <h1>DistTaskQueue</h1>
 <p class="subtitle">Gmail → PDF → Drive pipeline · live queue stats · auto-refresh every 1s</p>
+<p class="sync" id="gmail-sync">Gmail sync: —</p>
 
 <div class="grid">
   <div class="card span-3">
@@ -284,6 +304,30 @@
     if (s < 3600) return Math.floor(s / 60) + 'm ago';
     return Math.floor(s / 3600) + 'h ago';
   };
+
+  const fmtAge = (fromIso, toIso) => {
+    const s = Math.max(0, Math.floor((new Date(toIso) - new Date(fromIso)) / 1000));
+    if (s < 60) return s + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm';
+    if (s < 86400) return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+    return Math.floor(s / 86400) + 'd';
+  };
+
+  function renderGmailSync(sync, serverTime) {
+    const el = $('gmail-sync');
+    const archived = sync.last_email_archived
+      ? 'last email archived ' + fmtAge(sync.last_email_archived, serverTime) + ' ago'
+      : 'no emails archived yet';
+    if (sync.healthy) {
+      el.textContent = 'Gmail sync: running · last poll ' + fmtAge(sync.last_poll_success, serverTime) + ' ago · ' + archived;
+    } else if (sync.last_poll_success) {
+      el.textContent = 'Gmail sync: DOWN · no successful poll for ' + fmtAge(sync.last_poll_success, serverTime) + ' · ' + archived;
+    } else {
+      el.textContent = 'Gmail sync: DOWN · never synced';
+    }
+    el.classList.toggle('ok', sync.healthy);
+    el.classList.toggle('down', !sync.healthy);
+  }
 
   const ctx = $('chart').getContext('2d');
   const seriesLabels = ['fetch', 'render', 'upload', 'demo'];
@@ -357,6 +401,7 @@
       pulse('jc-running', sRes.job_counts.running ?? 0);
       pulse('jc-done',    sRes.job_counts.done    ?? 0);
       pulse('jc-dead',    sRes.job_counts.dead    ?? 0);
+      renderGmailSync(sRes.gmail_sync, sRes.server_time);
 
       const workersEl = $('workers');
       if (sRes.alive_workers && sRes.alive_workers.length) {
@@ -410,6 +455,8 @@
       $('footer').textContent = 'last refreshed ' + new Date().toLocaleTimeString();
     } catch (err) {
       $('footer').textContent = 'error: ' + err.message;
+      $('gmail-sync').textContent = 'Gmail sync: unknown · dashboard cannot reach the server';
+      $('gmail-sync').classList.remove('ok', 'down');
     }
   }
 
