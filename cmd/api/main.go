@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -30,6 +31,7 @@ func main() {
 	addr := envOr("API_ADDR", ":8080")
 	dsn := envOr("DATABASE_URL", "")
 	redisURL := envOr("REDIS_URL", "")
+	syncStaleAfter := envDurationSec("GMAIL_SYNC_STALE_AFTER_SEC", 300)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -61,6 +63,7 @@ func main() {
 		cfg.Store = store.New(pool)
 		cfg.Queue = queue.New(redis)
 		cfg.Redis = redis
+		cfg.SyncStaleAfter = syncStaleAfter
 		slog.Info("dashboard enabled")
 	} else {
 		slog.Info("dashboard disabled (DATABASE_URL and REDIS_URL not both set)")
@@ -96,4 +99,17 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func envDurationSec(k string, def int) time.Duration {
+	v := os.Getenv(k)
+	if v == "" {
+		return time.Duration(def) * time.Second
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		slog.Error("env var must be a positive integer of seconds", "key", k)
+		os.Exit(1)
+	}
+	return time.Duration(n) * time.Second
 }

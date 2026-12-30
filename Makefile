@@ -29,11 +29,14 @@ run: ## Run the api binary locally
 docker: ## Build the api Docker image
 	docker build -t disttaskqueue/api:dev .
 
-docker-up: ## Start local dev stack (api, postgres, redis)
-	docker compose up --build
+docker-up: ## Build from source and start full local stack (copy .env.example to .env first for Gmail/Drive)
+	docker compose -f docker-compose.yaml -f docker-compose.build.yaml up --build
 
 docker-down: ## Stop local dev stack
 	docker compose down -v
 
-k8s-validate: ## Validate k8s manifests offline (requires kubeconform)
-	kubeconform -summary -strict deploy/k8s/
+k8s-validate: ## Validate k8s manifests (requires kubeconform; fetches CRD schemas)
+	kubeconform -summary -strict \
+	  -schema-location default \
+	  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+	  deploy/k8s/

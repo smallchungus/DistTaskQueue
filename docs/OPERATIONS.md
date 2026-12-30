@@ -6,22 +6,23 @@ Runbooks for operating DistTaskQueue in production. For *what* each component do
 
 ## 1. System inventory
 
-What runs where, in the default deployment:
+What runs where. Current home: a Hetzner cx23 (2 vCPU / 4 GB, fsn1) running k3s.
 
 | Component | Binary / image | Replicas | Health |
 |---|---|---|---|
 | API | `ghcr.io/smallchungus/disttaskqueue-api:latest` (`/api`) | 1 | `GET /healthz` |
-| Worker — fetch | same image, `/worker --stage=fetch` | 1 | (no HTTP, relies on heartbeat) |
-| Worker — render | same image, `/worker --stage=render` | 1 | same |
-| Worker — upload | same image, `/worker --stage=upload` | 1 | same |
-| Worker — test (synthetic demo) | same image, `/worker --stage=test` | 0 or 1 | same |
+| Worker — fetch | same image, `/worker --stage=fetch` | 1–5 (KEDA) | (no HTTP, relies on heartbeat) |
+| Worker — render | same image, `/worker --stage=render` | 1–5 (KEDA) | same |
+| Worker — upload | same image, `/worker --stage=upload` | 1–5 (KEDA) | same |
+| Worker — test (synthetic demo) | same image, `/worker --stage=test` | 1–5 (KEDA) | same |
 | Sweeper | same image, `/sweeper` | 1 | same |
 | Scheduler | same image, `/scheduler` | 1 | same |
 | Gotenberg | `gotenberg/gotenberg:8` | 1 | `GET /health` |
 | Postgres | `postgres:16-alpine` StatefulSet | 1 | `pg_isready` |
 | Redis | `redis:7-alpine` StatefulSet | 1 | `redis-cli ping` |
+| KEDA | helm chart in `keda` namespace, ScaledObjects per worker pool (§13) | 3 pods | `kubectl -n keda get pods` |
 | Ingress | `api` (networking.k8s.io/v1) routed through Traefik | — | `GET /healthz` via public IP |
-| Cloudflare Tunnel | `cloudflared` on droplet (or as a Deployment) | 1 | tunnel connection count |
+| TLS / public URL | `https://dtq.willchennn.com` — Route53 A record + cert-manager (Let's Encrypt), terminated by Traefik | — | `curl https://dtq.willchennn.com/healthz` |
 
 Every container-app pod pulls from GHCR. The `dtq-secrets` Kubernetes Secret holds `POSTGRES_PASSWORD`, `TOKEN_ENCRYPTION_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`.
 
@@ -47,6 +48,7 @@ Every binary is 12-factor. No file-based config.
 |---|---|---|
 | `API_ADDR` | `:8080` | Listen address. |
 | `DATABASE_URL` / `REDIS_URL` | empty | **If both empty, dashboard is disabled** (pod still serves `/healthz` and `/version`). Set both to enable `/`, `/api/stats`, `/api/jobs/recent`, `/api/demo/*`. |
+| `GMAIL_SYNC_STALE_AFTER_SEC` | `300` | How old the last successful Gmail poll may be before `/api/stats` reports `gmail_sync.healthy: false` and the dashboard status line turns red. Keep it several times `SCHEDULER_POLL_INTERVAL_SEC`. |
 
 ### worker (`cmd/worker`)
 
@@ -385,6 +387,7 @@ Browser-side revocation (so Google invalidates the refresh token): https://myacc
 - `dtq_queue_depth{stage="fetch|render|upload|test"}` — gauge, LLEN of each queue.
 - `dtq_job_count{status="queued|running|done|dead"}` — gauge.
 - `dtq_alive_workers` — gauge, count of live heartbeat keys.
+- `dtq_last_poll_success_timestamp_seconds` — gauge, Unix time of the newest successful Gmail poll; `0` when no user has synced. Feeds the "Gmail sync stale" alert (§16).
 - Go runtime metrics from `promhttp` (heap, GC, goroutines).
 
 Sample Prometheus scrape config:
@@ -399,7 +402,7 @@ scrape_configs:
 
 ### 9.2 Dashboards
 
-Today: the built-in HTML dashboard at `/`. Queue-depth chart (Chart.js, 60 s window), job counts, live workers, recent jobs.
+Today: the built-in HTML dashboard at `/`. Gmail sync status line (green/red, last successful poll, last email archived), queue-depth chart (Chart.js, 60 s window), job counts, live workers, recent jobs.
 
 Future: Grafana dashboard fed by Prometheus. Not built; one-day task when we add Grafana to the cluster.
 
@@ -407,12 +410,10 @@ Future: Grafana dashboard fed by Prometheus. Not built; one-day task when we add
 
 ## 10. Backup & disaster recovery
 
-Not implemented today. What you'd add for real prod:
-
-- **Postgres:** logical backups via `pg_dump` on a CronJob, shipped to S3/GCS. Point-in-time recovery via WAL shipping (beyond k3s scope — use a managed Postgres for this).
+- **Postgres:** nightly `pg_dump | gzip` via the `pg-backup` CronJob (`deploy/k8s/31-pg-backup.yaml`, 03:50 UTC) to `/data/backups/`, 7-day rotation. Restore: `gunzip -c /data/backups/dtq-<date>.sql.gz | psql -h postgres -U dtq dtq` (run inside the postgres pod or a psql pod). Caveat stated plainly: the dump lives on the same node's disk, so this protects against DB corruption or accidental deletion, not node loss. Node loss recovery = re-provision (§3) + `oauth-setup` re-auth.
 - **Redis:** not backed up. It holds ephemeral queue state + folder cache. Loss means the sweeper re-pushes queued jobs from Postgres; folder cache rebuilds from Drive lookups on next upload. Acceptable.
-- **`TOKEN_ENCRYPTION_KEY`:** the one piece of irreplaceable infra state. Back it up to a separate secure location (1Password, AWS Secrets Manager, a vault). Loss = users must re-run `oauth-setup`.
-- **Data volume (`DATA_DIR`):** in-flight MIME/PDF/attachments. Loss means the scheduler re-enqueues on next poll (forward-sync advances the cursor AFTER emails are processed, so unprocessed emails are still at `historyId <= cursor` and re-sync). Accept the loss.
+- **`TOKEN_ENCRYPTION_KEY`:** the one piece of irreplaceable infra state. Keep a copy in a password manager (1Password etc.) — the cluster Secret is not a backup of itself. Loss = users must re-run `oauth-setup`.
+- **Data volume (`DATA_DIR`):** in-flight MIME/PDF/attachments. Loss means the scheduler re-enqueues on next poll (forward-sync advances the cursor AFTER emails are processed, so unprocessed emails are still at `historyId <= cursor` and re-sync). Accept the loss. Files older than 7 days are deleted daily by the `data-gc` CronJob (`deploy/k8s/30-data-gc.yaml`) so the 30 GB volume never fills.
 
 ---
 
@@ -422,9 +423,135 @@ Guidelines based on measured behavior.
 
 | Scenario | Recommended spec |
 |---|---|
-| Personal inbox, ~100 emails/day | 1 vCPU, 2 GB RAM, 30 GB disk (Hetzner CX22, DO $12 droplet). Runs cold. |
+| Personal inbox, ~100 emails/day | 1 vCPU, 2 GB RAM, 30 GB disk minimum. In production: Hetzner cx23 (2 vCPU / 4 GB, ~$6.5/mo) with headroom for KEDA scale-out. Runs cold. |
 | Personal inbox, ~1,000 emails/day | 2 vCPU, 4 GB RAM. Mostly for the Chromium renders during bursts. |
 | Multi-user, 10 users × 100 emails/day | 2 vCPU, 4 GB RAM + managed Postgres. PVC for workers must be RWX. |
 | Multi-user, 100+ users | Move Postgres + Redis to managed services (RDS + ElastiCache or equivalent). Scale render-worker to 3–5 replicas. Replace `/data` with object storage. |
 
 Render-worker is always the first bottleneck. Chromium's memory footprint per render (100–300 MB) dominates the box's RAM during bursts.
+
+---
+
+## 12. Runbook — chaos demo (kill a worker mid-job)
+
+Proves the crash-recovery story end to end: a worker dies while processing,
+the sweeper notices the expired heartbeat, the job retries on a fresh pod.
+
+Prerequisites: kubeconfig pointing at the cluster, the stack deployed, and
+the API reachable:
+
+    kubectl -n disttaskqueue port-forward svc/api 8080:80 &
+    export API_URL=http://localhost:8080
+
+Run:
+
+    ./scripts/chaos-demo.sh
+
+What you should see (timings depend on WORKER_HEARTBEAT_TTL_SEC=15 and the
+5 s sweep interval):
+
+1. Job enqueued and claimed within a second or two.
+2. Pod force-deleted while the job sleeps.
+3. ~15–25 s later the sweeper marks it `queued` with `err=worker died`,
+   `attempts=1`.
+4. The replacement pod (Deployment recreates it in seconds) claims and
+   finishes it: `done`.
+
+A captured run lives in `docs/chaos-demo-sample.txt`. If the demo stalls,
+check `kubectl -n disttaskqueue logs deploy/sweeper`.
+
+---
+
+## 13. Runbook — queue-depth autoscaling (KEDA)
+
+Worker Deployments scale 1–5 replicas on Redis queue depth via KEDA
+ScaledObjects (`deploy/k8s/29-keda-scaledobjects.yaml`). KEDA's redis
+scaler runs `LLEN queue:<stage>` every 5 s and drives a standard HPA;
+target is 25 queued jobs per replica.
+
+One-time install:
+
+    helm repo add kedacore https://kedacore.github.io/charts
+    helm repo update
+    helm install keda kedacore/keda --namespace keda --create-namespace
+
+Then `kubectl apply -f deploy/k8s/29-keda-scaledobjects.yaml`.
+
+Inspect scaling state:
+
+    kubectl -n disttaskqueue get scaledobjects
+    kubectl -n disttaskqueue get hpa
+    kubectl -n disttaskqueue describe scaledobject worker-test
+
+To load-test the scaler and produce the chart, see §14.
+
+---
+
+## 14. Runbook — flood loadtest with scaling chart
+
+Fires /api/demo/flood (1000 synthetic jobs, 250 ms each) while sampling
+queue depth and worker-test replicas every 2 s, then renders the chart.
+
+    kubectl -n disttaskqueue port-forward svc/api 8080:80 &
+    export API_URL=http://localhost:8080
+    OUT=docs/loadtest/flood-run.csv DURATION_SEC=540 ./scripts/hpa-loadtest.sh
+    python3 scripts/plot-loadtest.py docs/loadtest/flood-run.csv docs/loadtest/flood-run.png
+
+Knobs: DURATION_SEC (default 300), NAMESPACE (default disttaskqueue).
+Expect: depth spikes toward 1000, replicas step 1 -> 5 within ~30 s, the
+drain accelerates, and replicas return to 1 roughly 5 minutes after the
+queue empties (HPA downscale stabilization; KEDA's cooldownPeriod only
+applies when scaling from/to zero). A captured run lives in
+docs/loadtest/. Requires the KEDA ScaledObjects from §13.
+
+Depth is sampled from the api /metrics gauge, which refreshes every 10 s —
+bursts that drain faster than that window won't appear in the chart even
+though KEDA (which polls Redis directly) reacts to them.
+
+---
+
+## 15. Runbook — host firewall (hcloud)
+
+The `dtq` Hetzner firewall allows inbound tcp/22 and tcp/80 from anywhere
+and tcp/6443 (kube API) only from the home IP. Everything else is denied
+by default.
+
+If kubectl suddenly times out on 6443, the home IP changed. Fix:
+
+    hcloud firewall describe dtq          # see current rules
+    hcloud firewall delete-rule dtq --direction in --protocol tcp --port 6443 \
+      --source-ips <old-ip>/32 --source-ips <old-v6-prefix>/64
+    hcloud firewall add-rule dtq --direction in --protocol tcp --port 6443 \
+      --source-ips "$(curl -4 -s ifconfig.me)/32"
+
+Note: for IPv6 sources use the delegated /64 prefix, not the host /128 —
+home IPv6 privacy addresses rotate daily.
+
+---
+
+## 16. Runbook — metrics shipping + alerts (Grafana Cloud)
+
+Grafana Alloy (helm chart `grafana/alloy`, namespace `monitoring`) scrapes
+the api pod's /metrics every 60 s and remote-writes to Grafana Cloud's
+hosted Prometheus. Config: `deploy/k8s/alloy-values.yaml`. Credentials:
+Secret `monitoring/grafana-cloud`, key `token` (metrics-write scope only —
+it cannot query or manage the account).
+
+Install / update:
+
+    helm upgrade --install alloy grafana/alloy -n monitoring \
+      --create-namespace -f deploy/k8s/alloy-values.yaml
+
+Health: `kubectl -n monitoring logs -l app.kubernetes.io/name=alloy` —
+remote-write auth failures show as repeating `level=error` lines.
+
+Alert rules live in the Grafana Cloud UI (Alerting → Alert rules), not in
+the repo:
+
+1. "Gmail sync stale": `time() - max(dtq_last_poll_success_timestamp_seconds) > 1800`,
+   pending 5 m. Fires when no successful poll for 30 min — the dead-token
+   detector (WAR-STORIES #1).
+2. "Dead jobs": `sum(dtq_job_count{status="dead"}) > 0`, pending 10 m.
+
+Token rotation: mint a new metrics-write token in the Cloud portal
+(Prometheus tile → Details), update the Secret, restart the alloy pod.

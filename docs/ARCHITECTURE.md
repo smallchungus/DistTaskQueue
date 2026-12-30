@@ -21,7 +21,7 @@ The "hand-rolled" part is deliberate. A library like Asynq, Machinery, or River 
 
 ## 2. The one-paragraph explanation
 
-A **scheduler** polls Gmail every 5 minutes. New messages become rows in a `pipeline_jobs` table (Postgres, source of truth) and IDs on a Redis list (queue). Stateless **workers**, one pool per stage (fetch → render → upload), `BLPOP` an ID off the queue, atomically claim the job row via `UPDATE … WHERE status='queued' RETURNING`, process it, and either advance to the next stage or mark it done. Workers write a short-lived heartbeat key to Redis every 5 s while processing. A **sweeper** scans once every 5 s for (a) running jobs whose worker heartbeat expired → requeue, (b) queued jobs whose backoff elapsed → re-push to Redis, (c) queued jobs without `last_error` that have been sitting too long → re-push (recovers `BLPOP`-to-claim crashes). An **HTTP API** serves health + version endpoints and a live dashboard; a `/metrics` endpoint exposes Prometheus gauges for queue depth and job counts, set up to feed a future HPA. An **oauth-setup** one-shot CLI bootstraps the encrypted Google OAuth token into Postgres. All binaries build from the same Go image; Kubernetes manifests under `deploy/k8s/` apply unchanged to any k3s cluster (currently DigitalOcean today, Hetzner tomorrow).
+A **scheduler** polls Gmail every 5 minutes. New messages become rows in a `pipeline_jobs` table (Postgres, source of truth) and IDs on a Redis list (queue). Stateless **workers**, one pool per stage (fetch → render → upload), `BLMOVE` an ID into a per-worker processing list, atomically claim the job row via `UPDATE … WHERE status='queued' RETURNING`, process it, and either advance to the next stage or mark it done. Workers write a short-lived heartbeat key to Redis every 5 s for their whole process lifetime. A **sweeper** scans once every 5 s for (a) running jobs whose worker heartbeat expired → requeue, (b) queued jobs whose backoff elapsed → re-push to Redis, (c) queued jobs without `last_error` that have been sitting too long → re-push (recovers lost pushes), (d) processing-list entries of dead workers → moved back to the stage queue (recovers pop-to-claim crashes). An **HTTP API** serves health + version endpoints and a live dashboard; a `/metrics` endpoint exposes Prometheus gauges for queue depth and job counts (read by the dashboard and the loadtest chart; **KEDA** scales each worker pool 1–5 by polling Redis `LLEN` directly). An **oauth-setup** one-shot CLI bootstraps the encrypted Google OAuth token into Postgres. All binaries build from the same Go image; Kubernetes manifests under `deploy/k8s/` apply unchanged to any k3s cluster (born on DigitalOcean, now on Hetzner — the swap is a 20-minute runbook).
 
 ---
 
@@ -45,11 +45,11 @@ A secondary benefit: surgical retries. A 503 from the Drive upload API shouldn't
 
 ### 3.2 Why Postgres is the source of truth and Redis is a cache-like queue
 
-Redis is an excellent queue: `LPUSH` + `BLPOP` is a literal textbook producer/consumer pattern, latency is microseconds, and horizontal reads scale linearly. What Redis is **bad** at is authoritative state. A job claimed from Redis and then processed by a worker that dies before reporting back has no durable record that it ever existed.
+Redis is an excellent queue: `LPUSH` + `BLMOVE` is a literal textbook producer/consumer pattern, latency is microseconds, and horizontal reads scale linearly. What Redis is **bad** at is authoritative state. A job claimed from Redis and then processed by a worker that dies before reporting back has no durable record that it ever existed.
 
 Postgres fixes that. Every job is a `pipeline_jobs` row created by the scheduler before the Redis push. Claims are `UPDATE pipeline_jobs SET status='running', worker_id=…, claimed_at=now() WHERE id=$1 AND status='queued' RETURNING id` — atomic by Postgres's row-level locking. The Redis list holds only the *job ID*; the job itself lives in Postgres and survives any Redis scenario.
 
-The consequence: the system can tolerate Redis losing its in-memory queue (e.g., a pod restart without persistence) as long as the sweeper can find `status='queued'` rows and re-push them. It does. That's the "BLPOP-to-claim race" recovery path explained later.
+The consequence: the system can tolerate Redis losing its in-memory queue (e.g., a pod restart without persistence) as long as the sweeper can find `status='queued'` rows and re-push them. It does. That's the "pop-to-claim race" recovery path explained later.
 
 Alternative rejected: Redis streams with consumer groups. Streams give you durability (optional AOF persistence), consumer groups, and per-message ACKs. Functionally they solve the same problem. Two reasons I didn't use them:
 
@@ -60,7 +60,7 @@ Alternative rejected: Redis streams with consumer groups. Streams give you durab
 
 When a worker dies mid-job, we need to detect it and requeue. Two options:
 
-- **Heartbeat**: worker writes `SET heartbeat:<worker_id> now() EX 15s` every 5 s while processing. TTL > 2× interval so a single missed write doesn't expire. A separate sweeper polls for jobs with `status='running'` and asks Redis `EXISTS heartbeat:<worker_id>`; if missing, requeue.
+- **Heartbeat**: worker writes `SET heartbeat:<worker_id> now() EX 15s` every 5 s for its whole process lifetime. TTL > 2× interval so a single missed write doesn't expire. A separate sweeper polls for jobs with `status='running'` and asks Redis `EXISTS heartbeat:<worker_id>`; if missing, requeue.
 - **Key expiry notifications**: Redis can push events when keys expire, via `notify-keyspace-events`. We'd set a "job-in-flight" key with a TTL, and a listener would react to the expiry event by requeuing.
 
 Key expiry notifications are elegant but Redis docs are explicit: *they are not guaranteed delivery*. If the subscriber is disconnected at the moment the expiry fires, the event is lost. You'd need a periodic catch-up scan anyway. So you end up building both paths.
@@ -106,10 +106,9 @@ for _, u := range users {
 
 `worker --stage=fetch` runs `internal/handler.FetchHandler.Process()`. The worker framework (`internal/worker/worker.go`) does the same dance for every stage:
 
-1. `queue.BlockingPop(ctx, "fetch", 30s)` → get a job ID off `queue:fetch`. BLPOP, not LPOP, so workers idle without burning CPU.
+1. `queue.BlockingPop(ctx, "fetch", workerID, 30s)` → `BLMOVE queue:fetch processing:fetch:<workerID> RIGHT LEFT`. Blocking, so workers idle without burning CPU — and the popped ID survives in the processing list until the worker acks, so a crash between pop and claim loses nothing.
 2. Parse the UUID, call `store.ClaimJob(ctx, id, workerID)`. This is the atomic step: the SQL is `UPDATE … WHERE id=$1 AND status='queued'`. If a race lost (two workers popped the same ID somehow, or the sweeper already promoted it elsewhere), rows-affected is 0 and we get `ErrJobNotClaimable` — log, drop, move on.
-3. Spawn a heartbeat goroutine: `Queue.Heartbeat(ctx, workerID, 15s)` called every 5 s from a ticker, cancelled when the handler returns.
-4. Call the stage's `Handler.Process(ctx, job)`. For fetch, that's:
+3. Call the stage's `Handler.Process(ctx, job)`. For fetch, that's:
 
 ```go
 client := gmail.New(ctx, ...)                      // fresh per job, cheap
@@ -118,8 +117,8 @@ os.WriteFile(<DataDir>/mime/<jobID>.eml, raw, 0600)
 return "render", nil                                 // advance to next stage
 ```
 
-5. Worker sees non-empty `nextStage`, calls `store.AdvanceJob(jobID, "render")` which does `UPDATE … SET stage='render', status='queued', worker_id=NULL`. Then `queue.Push(ctx, "render", jobID)`.
-6. Heartbeat goroutine cancelled. Loop back to BLPOP.
+4. Worker sees non-empty `nextStage`, calls `store.AdvanceJob(jobID, "render")` which does `UPDATE … SET stage='render', status='queued', worker_id=NULL`. Then `queue.Push(ctx, "render", jobID)`.
+5. Ack: `LREM processing:fetch:<workerID> 1 <jobID>` (deferred — runs on every settle path: done, advanced, failed, claim race lost). Loop back to BLMOVE.
 
 ### Step 3 — Render worker builds the PDF
 
@@ -184,7 +183,7 @@ Return `""` (empty nextStage). The worker calls `store.MarkDone(jobID)`. Status 
 
 ### Step 5 — Dashboard sees the numbers move
 
-The HTTP API (`cmd/api`) is connected to the same Postgres and Redis. `/api/stats` runs `SELECT status, count(*) FROM pipeline_jobs GROUP BY status` and `LLEN queue:<stage>` for each stage. `/api/jobs/recent` queries the 25 most recent rows. The dashboard (`internal/api/dashboard.html`) polls both every second, feeds a Chart.js line chart with queue depths over a 60-second window, and re-renders the jobs table.
+The HTTP API (`cmd/api`) is connected to the same Postgres and Redis. `/api/stats` runs `SELECT status, count(*) FROM pipeline_jobs GROUP BY status` and `LLEN queue:<stage>` for each stage. It also returns a `gmail_sync` block: `last_poll_success` (newest `gmail_sync_state.updated_at`), `last_email_archived` (newest `completed_at` of a done, non-synthetic upload job), and `healthy`, which is true only while the last successful poll is younger than `GMAIL_SYNC_STALE_AFTER_SEC`. The dashboard renders that block as a green/red status line, so a dead OAuth token is visible on the page instead of hiding behind green pods (WAR-STORIES #1). `/api/jobs/recent` queries the 25 most recent rows. The dashboard (`internal/api/dashboard.html`) polls both every second, feeds a Chart.js line chart with queue depths over a 60-second window, and re-renders the jobs table.
 
 ---
 
@@ -229,16 +228,16 @@ Downsides: the image is bigger than it strictly needs to be (every worker pod ca
 **Lifecycle:**
 
 ```
+go heartbeatLoop(ctx)                            // writes heartbeat key every 5s, for the worker's whole process lifetime
+
 for {
     ctx.Done ? return
     id := queue.BlockingPop(ctx, stage, PopTimeout)  // idle here
     if err == ErrEmpty { continue }
+    defer queue.Ack(ctx, stage, workerID, id)        // LREM from the processing list; runs on every path below
     job, _ := store.ClaimJob(ctx, id, workerID)
     if err == ErrJobNotClaimable { continue }   // race, not a problem
-    hbCtx, cancel := ctx with context.Cancel
-    go heartbeatLoop(hbCtx)                      // writes heartbeat key every 5s
     nextStage, err := handler.Process(ctx, job)
-    cancel()                                     // stops the heartbeat goroutine
     if err != nil {
         store.MarkFailed(job.ID, err, now + backoff(attempts+1))
         continue
@@ -252,7 +251,7 @@ for {
 }
 ```
 
-**Graceful shutdown.** `ctx` in the outer loop is `signal.NotifyContext(ctx, SIGINT, SIGTERM)`. When Kubernetes sends SIGTERM (30 s before SIGKILL), the outer context cancels. In-flight handlers receive the cancel and can abort cleanly; BLPOP returns quickly because its own timeout is bounded by the context. The worker finishes the current job (at most PopTimeout + handler duration), then exits. Pods roll without job loss.
+**Graceful shutdown.** `ctx` in the outer loop is `signal.NotifyContext(ctx, SIGINT, SIGTERM)`. When Kubernetes sends SIGTERM (30 s before SIGKILL), the outer context cancels. In-flight handlers receive the cancel and abort; BLMOVE returns quickly because its own timeout is bounded by the context. The aborted job is marked failed, or recovered by orphan revival once its heartbeat expires, and retries on a fresh pod — at-least-once redelivery, not zero interruption. Separately, if a post-claim status write (GetJob/MarkFailed/AdvanceJob/MarkDone) fails, the worker exits so its heartbeat expires and the sweeper recovers the job.
 
 **Handler interface:**
 
@@ -271,21 +270,22 @@ The two-value return was a refactor during Phase 3E. The original interface retu
 
 ### 5.3 `cmd/sweeper`
 
-**What:** Runs `SweepOnce` every 5 s. Three passes per sweep:
+**What:** Runs `SweepOnce` every 5 s. Four passes per sweep:
 
-1. **Orphan revival.** `SELECT … WHERE status='running'`. For each row, check `EXISTS heartbeat:<worker_id>` in Redis. If absent, call `MarkFailed(id, "worker died", now())`. Status flips back to `queued` (or `dead` if max attempts reached).
-2. **Delayed-retry promotion.** `SELECT … WHERE status='queued' AND last_error IS NOT NULL AND next_run_at <= now()`. For each, `queue.Push(stage, id)`. These are jobs that failed, backed off, and whose backoff just elapsed.
-3. **Stale-queued revival.** `SELECT … WHERE status='queued' AND last_error IS NULL AND created_at < now() - interval`. Recovers jobs whose Redis push got consumed by a worker that crashed before `ClaimJob` — the worker BLPOPed the ID off the queue, then died, so the ID is gone from Redis but the row is still `queued` with no error. Sweeper re-pushes.
+1. **Processing reclaim.** `SCAN processing:*`. For each `processing:<stage>:<worker_id>` list whose worker heartbeat is absent, `LMOVE` every entry back to `queue:<stage>`. Recovers jobs whose worker died after popping but before acking.
+2. **Orphan revival.** `SELECT … WHERE status='running'`. For each row, check `EXISTS heartbeat:<worker_id>` in Redis. If absent, call `MarkFailed(id, "worker died", now())`. Status flips back to `queued` (or `dead` if max attempts reached).
+3. **Delayed-retry promotion.** `SELECT … WHERE status='queued' AND last_error IS NOT NULL AND next_run_at <= now()`. For each, `queue.Push(stage, id)`. These are jobs that failed, backed off, and whose backoff just elapsed.
+4. **Stale-queued revival.** `SELECT … WHERE status='queued' AND last_error IS NULL AND created_at < now() - interval`. Recovers jobs whose Redis push never landed or got lost — the pop-to-claim crash is now covered by the processing reclaim, so this pass is the backstop for missing pushes. Sweeper re-pushes.
 
-**Why three passes instead of a single unified query:**
+**Why four passes instead of a single unified query:**
 
-Each pass has a different trigger predicate and a different action. Collapsing them into one query makes the SQL harder to read and the failure modes harder to reason about. Three short methods beat one clever one.
+Each pass has a different trigger predicate and a different action. Collapsing them into one query makes the SQL harder to read and the failure modes harder to reason about. Four short methods beat one clever one.
 
 **Why 5 s instead of, say, 1 s or 60 s:**
 
 Recovery latency = interval. At 5 s, worker-crash recovery is within ~20 s worst case (heartbeat TTL 15 s + sweep interval 5 s). Faster sweeps mean more Postgres load; 5 s is a cheap compromise that still looks responsive on the dashboard. Each sweep is a handful of indexed queries against `pipeline_jobs`, so the load is trivial until the table has tens of millions of rows.
 
-**Duplicate pushes are safe.** If the sweeper pushes an ID that's already in Redis (e.g., a worker hasn't yet consumed it), two workers end up BLPOP-ing different ends of the queue and both try to claim. Postgres's `UPDATE … WHERE status='queued'` only succeeds for one; the other gets `ErrJobNotClaimable` and moves on. Wasted one round trip, no correctness loss.
+**Duplicate pushes are safe.** If the sweeper pushes an ID that's already in Redis (e.g., a worker hasn't yet consumed it), two workers end up popping different ends of the queue and both try to claim. Postgres's `UPDATE … WHERE status='queued'` only succeeds for one; the other gets `ErrJobNotClaimable` and moves on. Wasted one round trip, no correctness loss.
 
 ### 5.4 `cmd/scheduler`
 
@@ -348,11 +348,11 @@ The scheduler uses Gmail's `historyId` cursor, which shouldn't re-emit the same 
 
 ### 5.7 `internal/queue` — Redis layer
 
-**What:** `LPush`, `BRPop`, `LLen`, plus `Heartbeat` (SET with TTL) and `IsWorkerAlive` (EXISTS). One list per stage, key format `queue:<stage>`.
+**What:** `Push` (LPUSH), `BlockingPop` (BLMOVE into a per-worker processing list), `Ack` (LREM), `Depth` (LLEN), `Heartbeat` (SET with TTL), `IsWorkerAlive` (EXISTS), plus the sweeper's `ListProcessing` (SCAN `processing:*`) and `ReclaimProcessing` (LMOVE back to the queue). One list per stage, key format `queue:<stage>`; one processing list per worker, `processing:<stage>:<worker_id>`.
 
-**Why BRPOP instead of LPOP:**
+**Why BLMOVE instead of LPOP:**
 
-BLPOP/BRPOP blocks on empty queues. Workers can idle waiting for a job without a busy-poll loop. Combined with `LPUSH` we get FIFO ordering — the oldest job comes out first, which matches user expectation (first in, first out).
+BLMOVE blocks on empty queues. Workers can idle waiting for a job without a busy-poll loop. Combined with `LPUSH` we get FIFO ordering — the oldest job comes out first, which matches user expectation (first in, first out). And unlike a plain BLPOP, the popped ID isn't gone the moment it leaves the queue — it sits in the worker's processing list until acked, so a crash between pop and claim loses nothing.
 
 **Why not Redis streams:**
 
@@ -360,7 +360,7 @@ Covered above. Lists are a simpler primitive; streams would carry durability sem
 
 **Lua scripts (currently none):**
 
-Not used yet. A prospective use is a fused "pop-and-heartbeat" script that atomically pops a job ID from the queue and writes the first heartbeat, closing an even tighter race than the stale-queued sweeper already handles. Considered, decided the sweeper's recovery path is sufficient for now.
+Not used yet. A prospective use was a fused "pop-and-heartbeat" script that atomically popped a job ID and wrote a first heartbeat, shrinking the pop-to-claim window. BLMOVE made it moot — the popped ID already survives in the processing list until acked, and heartbeats now run for the whole process lifetime.
 
 ### 5.8 `internal/worker` — framework code
 
@@ -400,7 +400,7 @@ Gmail's history log distinguishes between "an email was added to the INBOX label
 
 ### 5.11 `internal/drive` — Drive client + folder cache
 
-**What:** `New(ctx, cfg)` builds an authenticated `*drive.Service`. `EnsureFolder(parent, name)` is list-or-create. `Upload(parent, name, type, bytes)` is a simple multipart create. `FolderCache` wraps Redis for folder-ID memoization.
+**What:** `New(ctx, cfg)` builds an authenticated `*drive.Service`. `EnsureFolder(parent, name)` is list-or-create. `Upload(parent, name, type, bytes)` is also list-or-create — same query shape as `EnsureFolder`, so a retried upload returns the existing file's ID instead of creating a duplicate. `FolderCache` wraps Redis for folder-ID memoization.
 
 **Why the folder cache matters:**
 
@@ -422,7 +422,7 @@ Drive folders don't vanish on a schedule. 24h is long enough that we never re-re
 
 Tried `go-wkhtmltopdf`, tried `gofpdf`, tried `chromedp` directly. Gotenberg wins for rendering real HTML — it's literally headless Chromium behind a small HTTP wrapper. CSS, web fonts, JavaScript (if enabled), embedded images all render faithfully. A Go-native library would produce PDFs that look like HTML from 1998.
 
-Downsides: Gotenberg is a ~200 MB container, and each render spikes memory by 100–300 MB (Chromium processes). On the $12/mo DO droplet with 2 GB RAM, one concurrent render is fine; two would push us into swap. For now, render-worker has `replicas: 1` and per-worker concurrency is 1 (one goroutine at a time in the handler). If we need more throughput, we scale render-worker horizontally and let each replica render one at a time.
+Downsides: Gotenberg is a ~200 MB container, and each render spikes memory by 100–300 MB (Chromium processes). On the €8/mo Hetzner box with 4 GB RAM, a couple of concurrent renders fit; per-worker concurrency stays at 1 (one goroutine at a time in the handler) and throughput scales horizontally — KEDA takes render-worker from 1 to 5 replicas on queue depth, each rendering one at a time.
 
 ### 5.13 `internal/handler` — stage handlers
 
@@ -485,11 +485,12 @@ What the system promises, and how.
 
 **Promise:** Every Gmail message enqueued will eventually produce at least one successful Drive upload, as long as infrastructure stays reachable.
 
-**How:** Three independent recovery paths:
+**How:** Four independent recovery paths:
 
-1. Worker crash during handler → heartbeat TTL expires → sweeper re-queues (§5.3 pass 1).
-2. Handler returns error → `MarkFailed` with `next_run_at = now + backoff`; sweeper promotes when backoff elapses (§5.3 pass 2).
-3. Worker crash between `BLPOP` and `ClaimJob` → sweeper re-pushes after `STALE_QUEUED_THRESHOLD_SEC` (§5.3 pass 3).
+1. Worker crash during handler → heartbeat TTL expires → sweeper re-queues (§5.3 pass 2).
+2. Handler returns error → `MarkFailed` with `next_run_at = now + backoff`; sweeper promotes when backoff elapses (§5.3 pass 3).
+3. Worker crash between `BLMOVE` and `ClaimJob` → the ID survives in the worker's processing list; sweeper moves it back to the stage queue (§5.3 pass 1). The pop itself can no longer lose a job.
+4. Redis push lost outright → sweeper re-pushes the stale queued row after `STALE_QUEUED_THRESHOLD_SEC` (§5.3 pass 4).
 
 **What breaks it:** Permanently losing both Postgres and Redis state simultaneously — the scheduler would re-poll Gmail with a lost cursor and re-enqueue from the current `historyId` forward, so strictly older emails in-flight at the moment of loss would be skipped. In practice both need durable volumes.
 
@@ -499,9 +500,11 @@ What the system promises, and how.
 
 **How:**
 
-- `processed_emails (user_id, gmail_message_id)` — unique index. Upload handler checks this table before uploading; if the email was already processed, marks the job done without re-uploading.
-- `Files.Create` with a parent and name will create a *new* folder even if one with the same name exists. The `EnsureFolder` list-first-then-create pattern prevents duplicates by returning the existing folder when present.
-- Drive file names are deterministic (`email.pdf` + sanitized attachment names). A double-upload from the same job would overwrite itself.
+- Enqueue-time: the partial unique index on `pipeline_jobs (user_id, gmail_message_id)` (§5.6) rejects a second in-flight job for the same email before it ever reaches a worker.
+- `Files.Create` with a parent and name will create a *new* file even if one with the same name exists — Drive does not dedupe on create. Both `EnsureFolder` and `Upload` (§5.11) work around this the same way: list by name + parent first, and return the existing ID instead of creating when a match is found.
+- Drive file names are deterministic (`email.pdf` + sanitized attachment names), so the list-before-create query always matches a prior upload of the same email.
+
+`processed_emails (user_id, gmail_message_id)` exists in the schema (§5.6) but nothing currently writes to it — the two mechanisms above are what actually prevent duplicates.
 
 **What breaks it:** Renaming `02_GmailBackup` mid-session would cause the folder cache to point at a stale ID; EnsureFolder would create a new one with the original name. Minor inconvenience, not data loss.
 
@@ -530,7 +533,7 @@ Each stage can scale independently by replica count. The key insight: all worker
 Expected bottleneck order (assuming real Google APIs aren't throttling):
 
 1. Gotenberg CPU for `render` (each render is single-threaded Chromium).
-2. Redis RTT for `BLPOP` on deep queues (microseconds per op, thousands per second achievable).
+2. Redis RTT for `BLMOVE` on deep queues (microseconds per op, thousands per second achievable).
 3. Postgres claim contention (hundreds per second on a single writer; horizontal Postgres needs read replicas + logical sharding, out of scope).
 
 The loadtest (`make loadtest`) hit ~2,400 jobs/sec on a laptop with 4 in-process workers — limited by Postgres round-trips, not any particular layer's throughput.
@@ -572,7 +575,7 @@ Not today's problem. Documented in OPERATIONS.md §6.
 
 ### 8.3 Swap procedure (concretely)
 
-A full migration from DigitalOcean → Hetzner takes ~15 minutes end-to-end. See [OPERATIONS.md §3](./OPERATIONS.md) for the actual steps. Summary of what survives:
+The DigitalOcean → Hetzner migration took ~20 minutes end-to-end when we ran it for real. See [OPERATIONS.md §3](./OPERATIONS.md) for the actual steps. Summary of what survives:
 
 - **Application code** — zero changes.
 - **K8s manifests** — zero changes (no cloud-specific fields).
@@ -617,6 +620,6 @@ Every one of these is a place I'd change my mind for a different project.
 Reading order for someone wanting to operate this:
 
 1. [README.md](../README.md) — how to run it locally.
-2. [OPERATIONS.md](./OPERATIONS.md) — runbooks: cloud swap, scale up, incident response.
-3. `docs/superpowers/specs/2026-04-17-distributed-task-queue-design.md` — the original design doc (spec-ish).
-4. `docs/superpowers/plans/*.md` — per-phase implementation plans (history of how each chunk was built).
+2. [SELF-HOSTING.md](./SELF-HOSTING.md) — the 10-minute self-host walkthrough.
+3. [OPERATIONS.md](./OPERATIONS.md) — runbooks: cloud swap, scale up, incident response.
+4. [WAR-STORIES.md](./WAR-STORIES.md) — the incidents behind the design decisions.

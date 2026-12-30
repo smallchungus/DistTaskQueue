@@ -21,13 +21,22 @@ type dashboard struct {
 	store *store.Store
 	queue *queue.Queue
 	redis *goredis.Client
+
+	syncStaleAfter time.Duration
 }
 
 type statsResponse struct {
 	QueueDepths  map[string]int64 `json:"queue_depths"`
 	JobCounts    map[string]int   `json:"job_counts"`
 	AliveWorkers []string         `json:"alive_workers"`
+	GmailSync    gmailSyncStatus  `json:"gmail_sync"`
 	ServerTime   time.Time        `json:"server_time"`
+}
+
+type gmailSyncStatus struct {
+	Healthy           bool       `json:"healthy"`
+	LastPollSuccess   *time.Time `json:"last_poll_success,omitempty"`
+	LastEmailArchived *time.Time `json:"last_email_archived,omitempty"`
 }
 
 // Ensure *queue.Queue satisfies queuePusher so mountDemo can accept it.
@@ -86,6 +95,13 @@ func (d *dashboard) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	resp.AliveWorkers = workers
 
+	syncStatus, err := d.gmailSync(ctx, resp.ServerTime)
+	if err != nil {
+		writeJSONErr(w, http.StatusInternalServerError, "gmail sync: "+err.Error())
+		return
+	}
+	resp.GmailSync = syncStatus
+
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -123,6 +139,20 @@ func (d *dashboard) jobCounts(ctx context.Context) (map[string]int, error) {
 		out[status] = n
 	}
 	return out, rows.Err()
+}
+
+func (d *dashboard) gmailSync(ctx context.Context, now time.Time) (gmailSyncStatus, error) {
+	const q = `
+		SELECT (SELECT max(updated_at) FROM gmail_sync_state),
+		       (SELECT max(completed_at) FROM pipeline_jobs
+		        WHERE stage = 'upload' AND status = 'done'
+		          AND is_synthetic = false AND gmail_message_id IS NOT NULL)`
+	var s gmailSyncStatus
+	if err := d.store.PoolForTest().QueryRow(ctx, q).Scan(&s.LastPollSuccess, &s.LastEmailArchived); err != nil {
+		return gmailSyncStatus{}, err
+	}
+	s.Healthy = s.LastPollSuccess != nil && now.Sub(*s.LastPollSuccess) < d.syncStaleAfter
+	return s, nil
 }
 
 func (d *dashboard) aliveWorkers(ctx context.Context) ([]string, error) {
