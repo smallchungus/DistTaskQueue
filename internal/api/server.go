@@ -22,6 +22,8 @@ type Config struct {
 	Store *store.Store
 	Queue *queue.Queue
 	Redis *goredis.Client
+
+	SyncStaleAfter time.Duration
 }
 
 func NewRouter(cfg Config) http.Handler {
@@ -30,7 +32,7 @@ func NewRouter(cfg Config) http.Handler {
 	r.Get("/version", versionHandler(cfg.Version, cfg.Commit))
 
 	if cfg.Store != nil && cfg.Queue != nil && cfg.Redis != nil {
-		d := &dashboard{store: cfg.Store, queue: cfg.Queue, redis: cfg.Redis}
+		d := &dashboard{store: cfg.Store, queue: cfg.Queue, redis: cfg.Redis, syncStaleAfter: cfg.SyncStaleAfter}
 		r.Get("/", d.index)
 		r.Get("/api/stats", d.stats)
 		r.Get("/api/jobs/recent", d.recentJobs)

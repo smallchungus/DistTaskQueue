@@ -183,7 +183,7 @@ Return `""` (empty nextStage). The worker calls `store.MarkDone(jobID)`. Status 
 
 ### Step 5 — Dashboard sees the numbers move
 
-The HTTP API (`cmd/api`) is connected to the same Postgres and Redis. `/api/stats` runs `SELECT status, count(*) FROM pipeline_jobs GROUP BY status` and `LLEN queue:<stage>` for each stage. `/api/jobs/recent` queries the 25 most recent rows. The dashboard (`internal/api/dashboard.html`) polls both every second, feeds a Chart.js line chart with queue depths over a 60-second window, and re-renders the jobs table.
+The HTTP API (`cmd/api`) is connected to the same Postgres and Redis. `/api/stats` runs `SELECT status, count(*) FROM pipeline_jobs GROUP BY status` and `LLEN queue:<stage>` for each stage. It also returns a `gmail_sync` block: `last_poll_success` (newest `gmail_sync_state.updated_at`), `last_email_archived` (newest `completed_at` of a done, non-synthetic upload job), and `healthy`, which is true only while the last successful poll is younger than `GMAIL_SYNC_STALE_AFTER_SEC`. The dashboard renders that block as a green/red status line, so a dead OAuth token is visible on the page instead of hiding behind green pods (WAR-STORIES #1). `/api/jobs/recent` queries the 25 most recent rows. The dashboard (`internal/api/dashboard.html`) polls both every second, feeds a Chart.js line chart with queue depths over a 60-second window, and re-renders the jobs table.
 
 ---
 
